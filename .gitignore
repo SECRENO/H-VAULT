@@ -1,0 +1,11 @@
+# Your own data - never publish these
+hvault.db
+hvault.db-journal
+hvault_data.json*
+archives/
+vault/
+*.part
+
+# Python
+__pycache__/
+*.pyc
