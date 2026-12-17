@@ -1,4 +1,4 @@
-# H-VAULT
+<img width="1080" height="288" alt="Screenshot_20261209-170924_Chrome" src="https://github.com/user-attachments/assets/eddbf5f4-9d9a-4d1b-ad75-9f1131bf70d1" />
 
 **HTC Hardware & Software Preservation Platform**
 
