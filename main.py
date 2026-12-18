@@ -1,20 +1,6 @@
-
-# ============================================================
-# H-VAULT
-# HTC Hardware & Software Preservation Platform
-# Version 0.1.4-indev
-#
-# New in this version:
-# - Archive sorting and record totals
-# - Case-insensitive archive search
-# - Duplicate-content detection using SHA-256
-# - More reliable file-change detection during hashing
-# - Separate integrity results for missing, modified and inaccessible files
-# - Expanded archive details and verification reports
-# - SQLite indexes for common archive sorting operations
-# - Improved path handling and input feedback
-# - Backward-compatible database initialization
-# ============================================================
+# H-VAULT - HTC Hardware & Software Preservation Platform
+# Version 0.1.4-indev (desktop window edition)
+# Standard library only. Python 3.8+.
 
 import os
 import sqlite3
@@ -269,202 +255,6 @@ def clean_path(path):
     path = os.path.expanduser(os.path.expandvars(path))
     return os.path.normpath(path)
 
-
-def read_record_id():
-
-    raw_id = input("Enter record ID: ").strip()
-
-    try:
-        return int(raw_id)
-
-    except ValueError:
-        print("Please enter a valid numeric ID.")
-        return None
-
-
-# ============================================================
-# DEVICE CATALOGUE
-# ============================================================
-
-def display_devices(rows):
-
-    if not rows:
-        print("No devices found.")
-        return
-
-    print("\n{:<5} {:<26} {:<20}".format(
-        "ID", "MODEL", "SERIES"
-    ))
-
-    print("-" * 55)
-
-    for device in rows:
-
-        print("{:<5} {:<26} {:<20}".format(
-            device[0],
-            device[1][:25],
-            device[2][:19]
-        ))
-
-        if device[3]:
-            print("      Notes:", device[3])
-
-    print("\nRecords shown:", len(rows))
-
-
-def show_devices():
-
-    print("\n--- HTC DEVICE CATALOGUE ---")
-
-    rows = fetch_all("""
-        SELECT id, model, series, notes
-        FROM devices
-        ORDER BY model COLLATE NOCASE
-    """)
-
-    display_devices(rows)
-
-
-def search_devices():
-
-    print("\n--- DEVICE SEARCH ---")
-
-    keyword = input(
-        "Enter model, series or keyword: "
-    ).strip()
-
-    if not keyword:
-        print("Search cancelled.")
-        return
-
-    pattern = "%" + keyword + "%"
-
-    rows = fetch_all("""
-        SELECT id, model, series, notes
-        FROM devices
-        WHERE model LIKE ?
-           OR series LIKE ?
-           OR notes LIKE ?
-        ORDER BY model COLLATE NOCASE
-    """, (pattern, pattern, pattern))
-
-    display_devices(rows)
-
-
-def add_device():
-
-    print("\n--- ADD HTC DEVICE ---")
-
-    model = input("Device model: ").strip()
-    series = input("Device series: ").strip()
-    notes = input("Notes: ").strip()
-
-    if not model or not series:
-        print("Model and series are required.")
-        return
-
-    try:
-
-        execute_query("""
-            INSERT INTO devices (model, series, notes)
-            VALUES (?, ?, ?)
-        """, (model, series, notes))
-
-        print("Device added successfully.")
-
-    except sqlite3.IntegrityError:
-        print("That device model already exists.")
-
-
-def edit_device():
-
-    print("\n--- EDIT HTC DEVICE ---")
-
-    device_id = read_record_id()
-
-    if device_id is None:
-        return
-
-    device = fetch_one("""
-        SELECT id, model, series, notes
-        FROM devices
-        WHERE id = ?
-    """, (device_id,))
-
-    if device is None:
-        print("Device not found.")
-        return
-
-    print("Press Enter to keep a value unchanged.")
-
-    model = input(
-        "Model [{}]: ".format(device[1])
-    ).strip() or device[1]
-
-    series = input(
-        "Series [{}]: ".format(device[2])
-    ).strip() or device[2]
-
-    notes = input(
-        "Notes [{}]: ".format(device[3])
-    ).strip() or device[3]
-
-    try:
-
-        execute_query("""
-            UPDATE devices
-            SET model = ?, series = ?, notes = ?
-            WHERE id = ?
-        """, (model, series, notes, device_id))
-
-        print("Device updated successfully.")
-
-    except sqlite3.IntegrityError:
-        print("Another device already uses that model name.")
-
-
-def delete_device():
-
-    print("\n--- DELETE DEVICE RECORD ---")
-
-    device_id = read_record_id()
-
-    if device_id is None:
-        return
-
-    device = fetch_one("""
-        SELECT id, model
-        FROM devices
-        WHERE id = ?
-    """, (device_id,))
-
-    if device is None:
-        print("Device not found.")
-        return
-
-    print("Selected device:", device[1])
-
-    confirmation = input(
-        "Type YES to delete this record: "
-    ).strip()
-
-    if confirmation == "YES":
-
-        execute_query(
-            "DELETE FROM devices WHERE id = ?",
-            (device_id,)
-        )
-
-        print("Device record deleted.")
-
-    else:
-        print("Deletion cancelled.")
-
-
-# ============================================================
-# ARCHIVE MANAGER — FILE HASHING
-# ============================================================
-
 def _file_signature(file_stat):
     """Return metadata used to detect changes while a file is being read."""
     return (
@@ -475,607 +265,503 @@ def _file_signature(file_stat):
         getattr(file_stat, "st_ctime_ns", int(file_stat.st_ctime * 1_000_000_000)),
     )
 
+import json, queue, threading
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
 
-def calculate_sha256(file_path):
-    """Calculate a SHA-256 checksum without loading the whole file into RAM."""
-    hasher = hashlib.sha256()
-    with open(file_path, "rb") as archive_file:
+THEMES = {
+    "light": dict(bg="#f3f6f4", card="#ffffff", fg="#17211b", mute="#5d6b62", side="#0f3d25"),
+    "dark": dict(bg="#121714", card="#1c2420", fg="#e8f0ea", mute="#93a398", side="#0a1f13"),
+}
+GREEN, LIT = "#1f8f4e", "#2fbf6b"
+SETTINGS = {"theme": "light", "size": 10, "page": "Devices", "confirm_exit": True}
+STATUS_COLORS = {"MATCH": "#1f8f4e", "MODIFIED": "#c77700", "MISSING": "#c0392b", "ERROR": "#8e44ad"}
+
+
+def hash_file(path, cancel, progress):
+    """Return (sha256, size, stable). Raises InterruptedError when cancelled."""
+    hasher, done = hashlib.sha256(), 0
+    with open(path, "rb") as handle:
+        before = os.fstat(handle.fileno())
         while True:
-            chunk = archive_file.read(1024 * 1024)
+            if cancel.is_set():
+                raise InterruptedError("Hashing was cancelled.")
+            chunk = handle.read(1024 * 1024)
             if not chunk:
                 break
             hasher.update(chunk)
-    return hasher.hexdigest()
-
-
-def calculate_sha256_stable(file_path):
-    """Hash an open file and report whether its metadata stayed stable."""
-    hasher = hashlib.sha256()
-
-    with open(file_path, "rb") as archive_file:
-        before = os.fstat(archive_file.fileno())
-
-        while True:
-            chunk = archive_file.read(1024 * 1024)
-            if not chunk:
-                break
-            hasher.update(chunk)
-
-        after = os.fstat(archive_file.fileno())
-
-    # Also detect replacement of the pathname while the original handle
-    # was being hashed.
-    path_after = os.stat(file_path)
-    stable = (
-        _file_signature(before) == _file_signature(after)
-        and _file_signature(after) == _file_signature(path_after)
-    )
+            done += len(chunk)
+            progress(done * 100.0 / max(before.st_size, 1))
+        after = os.fstat(handle.fileno())
+    latest = os.stat(path)
+    stable = (_file_signature(before) == _file_signature(after)
+              and (latest.st_size, latest.st_mtime) == (after.st_size, after.st_mtime))
     return hasher.hexdigest(), after.st_size, stable
 
 
-# ============================================================
-# ARCHIVE MANAGER — DISPLAY AND SORTING
-# ============================================================
-
-ARCHIVE_SORT_OPTIONS = {
-    "1": ("filename COLLATE NOCASE ASC", "Filename (A-Z)"),
-    "2": ("category COLLATE NOCASE ASC, filename COLLATE NOCASE ASC", "Category"),
-    "3": ("file_size DESC, filename COLLATE NOCASE ASC", "File size (largest first)"),
-    "4": ("added_at DESC, filename COLLATE NOCASE ASC", "Registration date (newest first)"),
-    "5": ("added_at ASC, filename COLLATE NOCASE ASC", "Registration date (oldest first)"),
-}
-
-
-def choose_archive_sort():
-    print("\nSort archives by:")
-    for number, (_, description) in ARCHIVE_SORT_OPTIONS.items():
-        print("{}. {}".format(number, description))
-
-    choice = input("Select sorting (1-5, default 1): ").strip() or "1"
-    if choice not in ARCHIVE_SORT_OPTIONS:
-        print("Invalid sorting choice. Using Filename (A-Z).")
-        choice = "1"
-
-    return ARCHIVE_SORT_OPTIONS[choice]
-
-
-def display_archives(rows, total_count=None, sort_label=None):
-    if not rows:
-        print("No matching archive records found.")
-        if total_count is not None:
-            print("Matching records: 0")
-        return
-
-    if sort_label:
-        print("Sorted by:", sort_label)
-
-    print("\n{:<5} {:<25} {:<20} {:>12}".format(
-        "ID", "FILENAME", "CATEGORY", "SIZE"
-    ))
-    print("-" * 68)
-
-    for archive in rows:
-        print("{:<5} {:<25} {:<20} {:>12}".format(
-            archive[0],
-            archive[1][:24],
-            archive[2][:19],
-            format_file_size(archive[3])
-        ))
-        print("      SHA256:", archive[4][:20] + "...")
-
-    if total_count is None:
-        total_count = len(rows)
-
-    print("\nRecords shown: {} / {}".format(len(rows), total_count))
-
-
-def show_archives():
-    print("\n--- REGISTERED ARCHIVES ---")
-    order_sql, sort_label = choose_archive_sort()
-
-    rows = fetch_all("""
-        SELECT id, filename, category, file_size, sha256
-        FROM archives
-        ORDER BY """ + order_sql
-    )
-    total_count = fetch_one("SELECT COUNT(*) FROM archives")[0]
-    display_archives(rows, total_count, sort_label)
-
-
-# ============================================================
-# ARCHIVE MANAGER — REGISTER FILE
-# ============================================================
-
-def register_archive():
-    print("\n--- REGISTER ARCHIVE FILE ---")
-    file_path = clean_path(input("Enter the full file path: "))
-
-    if not file_path:
-        print("No file path entered.")
-        return
-
-    if not os.path.isfile(file_path):
-        print("File not found or the path is not a regular file.")
-        return
-
-    file_path = os.path.abspath(file_path)
-    existing = fetch_one("""
-        SELECT id, filename
-        FROM archives
-        WHERE file_path = ?
-    """, (file_path,))
-
-    if existing is not None:
-        print("This file is already registered.")
-        print("Existing record ID:", existing[0])
-        print("Registered filename:", existing[1])
-        return
-
-    print("\nAvailable categories:")
-    for number, category_name in enumerate(ARCHIVE_CATEGORIES, start=1):
-        print("{}. {}".format(number, category_name))
-
-    category_choice = input("\nSelect a category (1-8): ").strip()
+def verify_row(row, cancel, progress):
+    """row = (id, path, filename, size, sha256) -> (status, report)."""
+    ident, path, name, size, checksum = row
+    head = "#{} {}\n{}\n".format(ident, name, path)
     try:
-        category_number = int(category_choice)
-        if not 1 <= category_number <= len(ARCHIVE_CATEGORIES):
-            raise ValueError
-        category = ARCHIVE_CATEGORIES[category_number - 1]
-    except ValueError:
-        print("Invalid category selection. Choose a number from 1 to 8.")
-        return
-
-    source_url = input("Original source URL (optional): ").strip()
-    notes = input("Additional notes (optional): ").strip()
-
-    try:
-        print("\nCalculating SHA-256 checksum...")
-        print("Large files are processed in 1 MB chunks to limit memory use.")
-        checksum, file_size, stable = calculate_sha256_stable(file_path)
-
+        if not os.path.exists(path):
+            return "MISSING", head + "The original file cannot be located."
+        current, length, stable = hash_file(path, cancel, progress)
         if not stable:
-            print("\nThe file changed or was replaced while hashing.")
-            print("Registration cancelled to avoid saving an unreliable checksum.")
-            return
-
-        duplicate_rows = fetch_all("""
-            SELECT id, filename, file_path, category
-            FROM archives
-            WHERE sha256 = ?
-            ORDER BY id
-        """, (checksum,))
-
-        if duplicate_rows:
-            print("\nWARNING: IDENTICAL CONTENT ALREADY REGISTERED")
-            print("The SHA-256 checksum matches these existing record(s):")
-            for duplicate in duplicate_rows:
-                print("  ID {} | {} | {}".format(
-                    duplicate[0], duplicate[1], duplicate[3]
-                ))
-                print("       {}".format(duplicate[2]))
-            print("This appears to be the same file content at another location.")
-            keep_duplicate = input(
-                "Register this additional copy anyway? Type YES to continue: "
-            ).strip()
-            if keep_duplicate != "YES":
-                print("Registration cancelled. Existing records were not changed.")
-                return
-
-        filename = os.path.basename(file_path)
-        print("\n--- FILE INFORMATION ---")
-        print("Filename:", filename)
-        print("Category:", category)
-        print("File path:", file_path)
-        print("Size:", format_file_size(file_size))
-        print("SHA-256:", checksum)
-
-        confirmation = input("\nType YES to register this file: ").strip()
-        if confirmation != "YES":
-            print("Registration cancelled.")
-            return
-
-        execute_query("""
-            INSERT INTO archives (
-                file_path, filename, category, source_url,
-                file_size, sha256, notes, added_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            file_path,
-            filename,
-            category,
-            source_url,
-            file_size,
-            checksum,
-            notes,
-            datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        ))
-
-        print("\nArchive registered successfully.")
-        print("Record saved. Original file was not moved or modified.")
-
-    except sqlite3.IntegrityError:
-        print("This file path is already registered.")
-    except (OSError, IOError) as error:
-        print("File operation failed:", error)
-    except sqlite3.Error as error:
-        print("Database operation failed:", error)
+            return "ERROR", head + "The file changed while being read. Run again."
+        same_size, same_hash = length == size, current == checksum
+        report = head + "Size: {} (registered {}, now {})\nSHA-256: {}\nRegistered: {}\nCurrent:    {}".format(
+            "same" if same_size else "DIFFERENT", format_file_size(size), format_file_size(length),
+            "same" if same_hash else "DIFFERENT", checksum, current)
+        return ("MATCH" if same_size and same_hash else "MODIFIED"), report
+    except InterruptedError:
+        raise
+    except OSError as error:
+        return "ERROR", head + "Could not read the file: {}".format(error)
 
 
-# ============================================================
-# ARCHIVE MANAGER — SEARCH
-# ============================================================
+class HVault(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.settings = dict(SETTINGS)
+        saved = fetch_one("SELECT setting_value FROM app_settings WHERE setting_key='gui'")
+        if saved:
+            try:
+                self.settings.update(json.loads(saved[0]))
+            except ValueError:
+                pass
+        self.title("{} {}".format(PROJECT_NAME, VERSION))
+        self.geometry("1040x640")
+        self.minsize(860, 520)
+        self.events, self.cancel, self.busy = queue.Queue(), threading.Event(), False
+        self.sort = {}
+        self.page = self.settings["page"]
+        self.build()
+        self.protocol("WM_DELETE_WINDOW", self.quit_app)
+        self.bind("<Control-f>", lambda e: self.page != "Settings" and self.search_box.focus_set())
+        self.after(80, self.poll)
 
-def search_archives():
-    print("\n--- ARCHIVE SEARCH ---")
-    keyword = input("Enter filename, category or keyword: ").strip()
+    # ---------- layout ----------
+    def build(self):
+        for child in self.winfo_children():
+            child.destroy()
+        self.c = c = THEMES.get(self.settings["theme"], THEMES["light"])
+        size = self.settings["size"]
+        self.font = ("Segoe UI", size)
+        self.configure(bg=c["bg"])
+        style = ttk.Style(self)
+        style.theme_use("clam")
+        style.configure("Treeview", background=c["card"], fieldbackground=c["card"], foreground=c["fg"],
+                        font=self.font, rowheight=size * 3, borderwidth=0)
+        style.configure("Treeview.Heading", background=GREEN, foreground="white", font=self.font + ("bold",))
+        style.map("Treeview", background=[("selected", LIT)], foreground=[("selected", "black")])
+        style.configure("TProgressbar", background=LIT, troughcolor=c["card"])
+        side = tk.Frame(self, bg=c["side"], width=210)
+        side.pack(side="left", fill="y")
+        side.pack_propagate(False)
+        tk.Label(side, text=PROJECT_NAME, bg=c["side"], fg="white",
+                 font=("Segoe UI", 20, "bold")).pack(pady=(22, 2))
+        tk.Label(side, text="HTC preservation", bg=c["side"], fg="#9fd8b5", font=self.font).pack(pady=(0, 18))
+        for page in ("Devices", "Browse Firmwares", "Settings"):
+            button = self.button(side, page, lambda p=page: self.show(p))
+            button.configure(bg=LIT if page == self.page else GREEN, pady=12)
+            button.pack(fill="x", padx=14, pady=5)
+        main = tk.Frame(self, bg=c["bg"])
+        main.pack(side="left", fill="both", expand=True, padx=18, pady=14)
+        self.status = tk.Label(main, anchor="w", bg=c["bg"], fg=c["mute"], font=self.font, text="Ready.")
+        self.status.pack(side="bottom", fill="x")
+        self.bar = ttk.Progressbar(main, maximum=100)
+        self.bar.pack(side="bottom", fill="x", pady=6)
+        tk.Label(main, text=self.page, anchor="w", bg=c["bg"], fg=c["fg"],
+                 font=("Segoe UI", size + 10, "bold")).pack(fill="x")
+        self.body = tk.Frame(main, bg=c["bg"])
+        self.body.pack(fill="both", expand=True)
+        {"Devices": self.devices_page, "Browse Firmwares": self.firmware_page,
+         "Settings": self.settings_page}.get(self.page, self.devices_page)()
 
-    if not keyword:
-        print("Search cancelled: enter at least one search term.")
-        return
+    def button(self, parent, text, command):
+        return tk.Button(parent, text=text, command=command, bg=GREEN, fg="white", activebackground=LIT,
+                         activeforeground="black", relief="flat", cursor="hand2", font=self.font, padx=12, pady=5)
 
-    pattern = "%" + keyword + "%"
-    order_sql, sort_label = choose_archive_sort()
+    def show(self, page):
+        if self.busy:
+            return self.say("WARNING: wait for the current task or press Cancel.")
+        self.page = page
+        self.build()
 
-    rows = fetch_all("""
-        SELECT id, filename, category, file_size, sha256
-        FROM archives
-        WHERE filename LIKE ? COLLATE NOCASE
-           OR category LIKE ? COLLATE NOCASE
-           OR source_url LIKE ? COLLATE NOCASE
-           OR notes LIKE ? COLLATE NOCASE
-           OR file_path LIKE ? COLLATE NOCASE
-        ORDER BY """ + order_sql,
-        (pattern, pattern, pattern, pattern, pattern)
-    )
+    def say(self, text):
+        self.status.configure(text=text)
 
-    print("\nSearch term:", keyword)
-    display_archives(rows, len(rows), sort_label)
+    def toolbar(self, actions):
+        row = tk.Frame(self.body, bg=self.c["bg"])
+        row.pack(fill="x", pady=(8, 0))
+        for text, command in actions:
+            self.button(row, text, command).pack(side="left", padx=(0, 6))
 
+    def table(self, columns, loader, actions, double):
+        self.toolbar(actions)
+        self.query = tk.StringVar()
+        row = tk.Frame(self.body, bg=self.c["bg"])
+        row.pack(fill="x", pady=8)
+        tk.Label(row, text="Search", bg=self.c["bg"], fg=self.c["fg"], font=self.font).pack(side="left")
+        self.search_box = tk.Entry(row, textvariable=self.query, font=self.font, bg=self.c["card"],
+                                   fg=self.c["fg"], insertbackground=self.c["fg"], relief="flat")
+        self.search_box.pack(side="left", fill="x", expand=True, padx=8, ipady=4)
+        self.count = tk.Label(row, bg=self.c["bg"], fg=self.c["mute"], font=self.font)
+        self.count.pack(side="right")
+        frame = tk.Frame(self.body, bg=self.c["bg"])
+        frame.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(frame, columns=columns, show="headings", selectmode="browse")
+        scroll = ttk.Scrollbar(frame, command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.tree.pack(fill="both", expand=True)
+        for index, name in enumerate(columns):
+            self.tree.heading(name, text=name, command=lambda i=index: self.sort_by(i))
+            self.tree.column(name, width=240 if index == 0 else 130)
+        self.loader = loader
+        self.query.trace_add("write", lambda *a: self.reload())
+        self.tree.bind("<Double-1>", lambda e: self.tree.identify_row(e.y) and double())
+        self.reload()
 
-# ============================================================
-# ARCHIVE MANAGER — DETAILS
-# ============================================================
+    def sort_by(self, index):
+        previous = self.sort.get(self.page)
+        self.sort[self.page] = (index, bool(previous and previous[0] == index and not previous[1]))
+        self.reload()
 
-def archive_details():
-    print("\n--- ARCHIVE DETAILS ---")
-    archive_id = read_record_id()
-    if archive_id is None:
-        return
+    def reload(self):
+        records = self.loader()  # (id, visible values, sort keys, searchable text)
+        word = self.query.get().strip().casefold()
+        found = [r for r in records if word in r[3].casefold()]
+        index, reverse = self.sort.get(self.page, (0, False))
+        found.sort(key=lambda r: r[2][index], reverse=reverse)
+        self.tree.delete(*self.tree.get_children())
+        for record in found:
+            self.tree.insert("", "end", iid=str(record[0]), values=record[1])
+        self.count.configure(text="{} of {}".format(len(found), len(records)))
+        if not found:
+            self.say("No results. Try a shorter word or clear the search." if records
+                     else "Nothing here yet. Use the green Add button.")
+        else:
+            self.say("Click a column title to sort. Double-click a row to open it.")
 
-    archive = fetch_one("""
-        SELECT id, file_path, filename, category, source_url,
-               file_size, sha256, notes, added_at
-        FROM archives
-        WHERE id = ?
-    """, (archive_id,))
+    def selected(self):
+        picked = self.tree.selection()
+        if picked:
+            return int(picked[0])
+        self.say("WARNING: select a row first.")
 
-    if archive is None:
-        print("Archive record not found.")
-        return
+    def window(self, title):
+        top = tk.Toplevel(self, bg=self.c["bg"], padx=14, pady=14)
+        top.title(title)
+        top.transient(self)
+        top.grab_set()
+        return top
 
-    print("\nRecord ID:", archive[0])
-    print("Filename:", archive[2])
-    print("Category:", archive[3])
-    print("File path:", archive[1])
-    print("Registered size:", format_file_size(archive[5]))
-    print("SHA-256:", archive[6])
-    print("Source URL:", archive[4] or "Not provided")
-    print("Notes:", archive[7] or "None")
-    print("Date registered:", archive[8])
+    def text_window(self, title, content):
+        top = self.window(title)
+        text = tk.Text(top, width=82, height=24, wrap="word", font=self.font, bg=self.c["card"],
+                       fg=self.c["fg"], relief="flat", padx=12, pady=10)
+        text.insert("1.0", content)
+        text.configure(state="disabled")
+        text.pack(fill="both", expand=True)
+        self.button(top, "Close", top.destroy).pack(pady=(10, 0))
 
-    if not os.path.exists(archive[1]):
-        print("Local file status: MISSING")
-    elif not os.path.isfile(archive[1]):
-        print("Local file status: UNAVAILABLE (path is not a regular file)")
-    else:
-        try:
-            current_size = os.path.getsize(archive[1])
-            readable = os.access(archive[1], os.R_OK)
-            print("Local file status: PRESENT")
-            print("Current size:", format_file_size(current_size))
-            print("Read access:", "AVAILABLE" if readable else "DENIED")
-            if current_size != archive[5]:
-                print("Size status: DIFFERENT FROM REGISTERED SIZE")
+    def form(self, title, fields, save):
+        """fields = [(label, value, choices or None)]; save(values) closes on True."""
+        top = self.window(title)
+        variables = []
+        for number, (label, value, choices) in enumerate(fields):
+            tk.Label(top, text=label, bg=self.c["bg"], fg=self.c["fg"], font=self.font).grid(
+                row=number, column=0, sticky="w", pady=4)
+            variable = tk.StringVar(value=value)
+            if choices:
+                widget = ttk.Combobox(top, textvariable=variable, values=choices, state="readonly", width=42)
             else:
-                print("Size status: MATCH")
-        except OSError as error:
-            print("Local file status: ERROR -", error)
+                widget = tk.Entry(top, textvariable=variable, width=45, font=self.font)
+            widget.grid(row=number, column=1, padx=8)
+            variables.append(variable)
 
+        def submit():
+            if save([v.get().strip() for v in variables]):
+                top.destroy()
+        self.button(top, "Save", submit).grid(row=len(fields), column=1, sticky="e", pady=10)
 
-# ============================================================
-# ARCHIVE MANAGER — VERIFY INTEGRITY
-# ============================================================
+    # ---------- devices ----------
+    def devices_page(self):
+        def load():
+            rows = fetch_all("SELECT id, model, series, notes FROM devices")
+            return [(r[0], r[1:], [v.casefold() for v in r[1:]], " ".join(r[1:])) for r in rows]
+        self.table(("Model", "Series", "Notes"), load,
+                   [("Add device", self.edit_device), ("Edit", lambda: self.open_device()),
+                    ("Delete", self.delete_device)], self.open_device)
 
-def verify_archive():
-    print("\n--- SHA-256 INTEGRITY VERIFICATION ---")
-    archive_id = read_record_id()
-    if archive_id is None:
-        return
+    def open_device(self):
+        ident = self.selected()
+        if ident:
+            self.edit_device(ident)
 
-    archive = fetch_one("""
-        SELECT id, file_path, filename, file_size, sha256
-        FROM archives
-        WHERE id = ?
-    """, (archive_id,))
+    def edit_device(self, ident=None):
+        old = fetch_one("SELECT model, series, notes FROM devices WHERE id=?", (ident,)) if ident else ("", "", "")
 
-    if archive is None:
-        print("Archive record not found.")
-        return
+        def save(values):
+            if not values[0] or not values[1]:
+                messagebox.showwarning("Warning", "Model and series are required.")
+                return False
+            try:
+                if ident:
+                    execute_query("UPDATE devices SET model=?, series=?, notes=? WHERE id=?", values + [ident])
+                else:
+                    execute_query("INSERT INTO devices (model, series, notes) VALUES (?,?,?)", values)
+            except sqlite3.Error as error:
+                messagebox.showerror("Error", "Not saved (is the model already listed?)\n{}".format(error))
+                return False
+            self.reload()
+            self.say("SUCCESS: device saved.")
+            return True
+        self.form("Edit device" if ident else "Add device",
+                  [("Model", old[0], None), ("Series", old[1], None), ("Notes", old[2], None)], save)
 
-    file_path = archive[1]
-    expected_size = archive[3]
-    expected_checksum = archive[4]
+    def delete_device(self):
+        ident = self.selected()
+        if ident and messagebox.askyesno("Warning", "Delete this device record?"):
+            execute_query("DELETE FROM devices WHERE id=?", (ident,))
+            self.reload()
 
-    print("File:", archive[2])
-    print("Registered size:", format_file_size(expected_size))
+    # ---------- firmware ----------
+    def firmware_page(self):
+        def load():
+            rows = fetch_all("SELECT id, filename, category, file_size, added_at, source_url, notes, "
+                             "file_path, sha256 FROM archives")
+            return [(r[0], (r[1], r[2], format_file_size(r[3]), r[4]),
+                     (r[1].casefold(), r[2].casefold(), r[3], r[4]),
+                     " ".join(str(v) for v in r[1:])) for r in rows]
+        self.table(("Filename", "Category", "Size", "Registered"), load,
+                   [("Add file", self.add_file), ("Details", self.details), ("Verify", self.verify_one),
+                    ("Verify all", self.verify_all), ("Export checksums", self.export),
+                    ("Remove", self.remove), ("Cancel", self.cancel.set)], self.details)
 
-    if not os.path.exists(file_path):
-        print("\nRESULT: MISSING")
-        print("The registered file path cannot be found.")
-        return
+    def run_task(self, label, work, done):
+        if self.busy:
+            return self.say("WARNING: another task is running.")
+        self.busy = True
+        self.cancel.clear()
+        self.say(label)
 
-    if not os.path.isfile(file_path):
-        print("\nRESULT: ERROR")
-        print("The registered path does not point to a regular file.")
-        return
+        def worker():
+            try:
+                result = work(lambda p: self.events.put(("progress", p)))
+                self.events.put(("done", lambda: done(result)))
+            except Exception as error:
+                message = "Stopped: {}".format(error)
+                self.events.put(("done", lambda: self.say(message)))
+        threading.Thread(target=worker, daemon=True).start()
 
-    try:
-        print("\nRecalculating SHA-256...")
-        current_checksum, current_size, stable = calculate_sha256_stable(file_path)
+    def poll(self):
+        self.after(80, self.poll)  # first, so one failed callback never stops it
+        while not self.events.empty():
+            kind, value = self.events.get()
+            if kind == "progress":
+                self.bar["value"] = value
+            else:
+                self.busy = False
+                self.bar["value"] = 0
+                value()
 
-        if not stable:
-            print("\nRESULT: ERROR")
-            print("The file changed or was replaced during verification.")
-            print("The result is inconclusive; run verification again.")
+    def add_file(self):
+        if self.busy:
+            return self.say("WARNING: another task is running.")
+        path = filedialog.askopenfilename(title="Choose a file to preserve")
+        if not path:
             return
+        path = os.path.abspath(path)
+        if fetch_one("SELECT 1 FROM archives WHERE file_path=?", (path,)):
+            return messagebox.showwarning("Warning", "This file path is already registered.")
+        self.run_task("Calculating SHA-256...", lambda p: hash_file(path, self.cancel, p),
+                      lambda result: self.confirm_file(path, *result))
 
-        size_matches = current_size == expected_size
-        checksum_matches = current_checksum == expected_checksum
+    def confirm_file(self, path, checksum, size, stable):
+        if not stable:
+            return messagebox.showerror("Error", "The file changed while hashing. Try again.")
+        same = fetch_all("SELECT id, filename, file_path FROM archives WHERE sha256=?", (checksum,))
+        note = "".join("\nID {}: {}\n{}".format(*r) for r in same)
+        text = "{}\n{}\nSize: {}\nSHA-256: {}".format(os.path.basename(path), path,
+                                                      format_file_size(size), checksum)
+        if note:
+            text += "\n\nWARNING: identical content is already registered:" + note
+        if not messagebox.askyesno("Confirm registration", text + "\n\nRegister this file?"):
+            return self.say("Registration cancelled.")
 
-        print("\nCurrent size:", format_file_size(current_size))
-        print("Size comparison:", "MATCH" if size_matches else "DIFFERENT")
-        print("\nRegistered SHA-256:")
-        print(expected_checksum)
-        print("\nCurrent SHA-256:")
-        print(current_checksum)
-        print("\nChecksum comparison:", "MATCH" if checksum_matches else "DIFFERENT")
+        def save(values):
+            try:
+                execute_query("INSERT INTO archives (file_path, filename, category, source_url, file_size, "
+                              "sha256, notes, added_at) VALUES (?,?,?,?,?,?,?,?)",
+                              (path, os.path.basename(path), values[0], values[1], size, checksum, values[2],
+                               datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+            except sqlite3.Error as error:
+                messagebox.showerror("Error", str(error))
+                return False
+            self.reload()
+            self.say("SUCCESS: file registered. The original was not moved or changed.")
+            return True
+        self.form("File information", [("Category", "Firmware", ARCHIVE_CATEGORIES),
+                                       ("Source URL", "", None), ("Notes", "", None)], save)
 
-        if size_matches and checksum_matches:
-            print("\nRESULT: MATCH")
-            print("The file matches its registered size and SHA-256 checksum.")
+    def details(self):
+        ident = self.selected()
+        if not ident:
+            return
+        r = fetch_one("SELECT filename, category, file_path, file_size, sha256, source_url, notes, added_at "
+                      "FROM archives WHERE id=?", (ident,))
+        exists = os.path.isfile(r[2])
+        access = "DENIED"
+        if exists:
+            try:
+                with open(r[2], "rb") as handle:
+                    handle.read(1)
+                access = "AVAILABLE"
+            except OSError:
+                pass
+        self.text_window("Archive #{}".format(ident), (
+            "FILE\n{}\n{}\n\nCATEGORY\n{}\n\nREGISTERED SIZE\n{}\n\nSHA-256\n{}\n\nSTATUS\nExists: {}\n"
+            "Read access: {}\n\nSOURCE\n{}\n\nNOTES\n{}\n\nADDED\n{}").format(
+                r[0], r[2], r[1], format_file_size(r[3]), r[4], "YES" if exists else "NO", access,
+                r[5] or "Not provided", r[6] or "None", r[7]))
+
+    def verify(self, rows):
+        def work(progress):
+            results = []
+            for number, row in enumerate(rows):
+                results.append(verify_row(row, self.cancel,
+                                          lambda p: progress((number * 100 + p) / len(rows))))
+            return results
+
+        def done(results):
+            totals = {s: sum(1 for r in results if r[0] == s) for s in STATUS_COLORS}
+            summary = "   ".join("{}: {}".format(k, v) for k, v in totals.items())
+            self.say("Verification finished.  " + summary)
+            self.text_window("Verification report", summary + "\n\n" + "\n\n".join(
+                "RESULT: {}\n{}".format(*r) for r in results))
+        self.run_task("Verifying {} file(s)...".format(len(rows)), work, done)
+
+    def verify_one(self):
+        ident = self.selected()
+        if ident:
+            self.verify(fetch_all("SELECT id, file_path, filename, file_size, sha256 FROM archives WHERE id=?",
+                                  (ident,)))
+
+    def verify_all(self):
+        rows = fetch_all("SELECT id, file_path, filename, file_size, sha256 FROM archives ORDER BY id")
+        if rows:
+            self.verify(rows)
         else:
-            print("\nRESULT: MODIFIED")
-            if not size_matches:
-                print("- File size differs from the registered size.")
-            if not checksum_matches:
-                print("- SHA-256 differs from the registered checksum.")
+            self.say("Nothing to verify yet.")
+
+    def export(self):
+        rows = fetch_all("SELECT sha256, filename FROM archives ORDER BY filename")
+        if not rows:
+            return self.say("Nothing to export yet.")
+        target = filedialog.asksaveasfilename(initialfile="SHA256SUMS.txt", defaultextension=".txt")
+        if target:
+            try:
+                with open(target, "w", encoding="utf-8", newline="\n") as handle:
+                    handle.writelines("{}  {}\n".format(*r) for r in rows)
+                self.say("SUCCESS: {} checksums exported.".format(len(rows)))
+            except OSError as error:
+                messagebox.showerror("Error", str(error))
+
+    def remove(self):
+        ident = self.selected()
+        if ident and not self.busy and messagebox.askyesno(
+                "Warning", "Remove this record?\nThe actual file will NOT be deleted."):
+            execute_query("DELETE FROM archives WHERE id=?", (ident,))
+            self.reload()
+
+    # ---------- settings ----------
+    def settings_page(self):
+        theme = tk.StringVar(value=self.settings["theme"])
+        size = tk.IntVar(value=self.settings["size"])
+        start = tk.StringVar(value=self.settings["page"])
+        confirm = tk.BooleanVar(value=self.settings["confirm_exit"])
+
+        def apply():
+            self.settings.update(theme=theme.get(), size=size.get(), page=start.get(), confirm_exit=confirm.get())
+            execute_query("INSERT OR REPLACE INTO app_settings VALUES ('gui', ?)", (json.dumps(self.settings),))
+            self.build()
+            self.say("SUCCESS: settings saved.")
+
+        card = tk.Frame(self.body, bg=self.c["card"], padx=20, pady=16)
+        card.pack(fill="x", pady=12)
+        for number, (label, variable, choices) in enumerate((
+                ("Theme", theme, ("light", "dark")), ("Text size", size, (9, 10, 11, 12)),
+                ("Open on startup", start, ("Devices", "Browse Firmwares")))):
+            tk.Label(card, text=label, bg=self.c["card"], fg=self.c["fg"], font=self.font).grid(
+                row=number, column=0, sticky="w", pady=6)
+            ttk.Combobox(card, textvariable=variable, values=choices, state="readonly").grid(
+                row=number, column=1, padx=16)
+        tk.Checkbutton(card, text="Ask before closing", variable=confirm, bg=self.c["card"], fg=self.c["fg"],
+                       selectcolor=self.c["card"], activebackground=self.c["card"], font=self.font).grid(
+                           row=3, column=0, columnspan=2, sticky="w")
+        self.toolbar([("Save settings", apply), ("Back up database", self.backup), ("About", self.about)])
+
+    def backup(self):
+        target = filedialog.asksaveasfilename(initialfile="devices-backup.db", defaultextension=".db")
+        if not target:
+            return
+        if os.path.abspath(target) == os.path.abspath(DATABASE_PATH):
+            return messagebox.showwarning("Warning", "Choose a different file from the live database.")
+        source, copy = get_connection(), sqlite3.connect(target)
+        try:
+            source.backup(copy)
+            self.say("SUCCESS: database backed up.")
+        except sqlite3.Error as error:
+            messagebox.showerror("Error", str(error))
+        finally:
+            source.close()
+            copy.close()
+
+    def about(self):
+        devices = fetch_one("SELECT COUNT(*) FROM devices")[0]
+        files = fetch_one("SELECT COUNT(*) FROM archives")[0]
+        self.text_window("About H-VAULT", ABOUT.format(VERSION, devices, files, DATABASE_PATH))
+
+    def quit_app(self):
+        if self.settings["confirm_exit"] or self.busy:
+            if not messagebox.askyesno("H-VAULT", "Close H-VAULT? Saved records are kept."):
+                return
+        self.cancel.set()
+        self.destroy()
+
+
+ABOUT = """H-VAULT
+HTC Hardware & Software Preservation Platform
+Version {0}
+
+WHY IT EXISTS
+HTC shaped the early years of Android: metal bodies, BoomSound speakers, HTC Sense, and a community that unlocked, flashed and rebuilt its phones for years past their official life. Much of what made that possible is fragile. Download pages close, file hosts expire, forum links rot, and a firmware package that one person needs to revive a bootlooping phone may survive on only one forgotten hard drive. HTCdev, the home of HTC bootloader unlocking, is scheduled to close on 31 December 2026. H-VAULT exists so that this history is collected, described and kept trustworthy.
+
+WHAT IT DOES
+The device catalogue records HTC models and your notes about them. Browse Firmwares keeps a record of firmware, kernel sources, recoveries, documentation, drivers, tools, SDKs and Nandroid backups. Each file gets a SHA-256 fingerprint, so copies are recognized even under another name, and any later change can be detected.
+
+HOW TO READ A REPORT
+MATCH means the file equals its registered state. MODIFIED means its size or checksum differs. MISSING means it cannot be found. ERROR means the check could not be completed.
+
+A matching checksum proves a file is unchanged since registration. It does not prove the file is official or safe to flash. Always record where a file came from, check that it fits your exact model and CID, and keep a second copy on another drive.
+
+YOUR DATA
+H-VAULT works offline. It never moves, edits or deletes your files; removing a record only removes the record.
+
+Device records: {1}
+Registered files: {2}
+Database: {3}
+"""
 
-    except (OSError, IOError, PermissionError) as error:
-        print("\nRESULT: ERROR")
-        print("The file could not be read or verified:", error)
-
-
-# ============================================================
-# ARCHIVE MANAGER — REMOVE RECORD
-# ============================================================
-
-def remove_archive_record():
-
-    print("\n--- REMOVE ARCHIVE RECORD ---")
-
-    archive_id = read_record_id()
-
-    if archive_id is None:
-        return
-
-    archive = fetch_one("""
-        SELECT id, filename, file_path
-        FROM archives
-        WHERE id = ?
-    """, (archive_id,))
-
-    if archive is None:
-        print("Archive record not found.")
-        return
-
-    print("Selected file:", archive[1])
-    print("\nWARNING:")
-    print("This removes the database record only.")
-    print("The actual file will NOT be deleted.")
-
-    confirmation = input(
-        "\nType DELETE to remove this record: "
-    ).strip()
-
-    if confirmation == "DELETE":
-
-        execute_query(
-            "DELETE FROM archives WHERE id = ?",
-            (archive_id,)
-        )
-
-        print("Archive record removed.")
-        print("Original file left untouched.")
-
-    else:
-        print("Operation cancelled.")
-
-
-# ============================================================
-# ARCHIVE MANAGER — MAIN MENU
-# ============================================================
-
-def archive_manager():
-
-    while True:
-
-        print("\n" + "=" * 52)
-        print("                 ARCHIVE MANAGER")
-        print("=" * 52)
-
-        print("1. Register an existing file")
-        print("2. View registered archives")
-        print("3. Search archive records")
-        print("4. View archive details")
-        print("5. Verify file integrity")
-        print("6. Remove an archive record")
-        print("7. Return to main menu")
-
-        choice = input(
-            "\nSelect an option (1-7): "
-        ).strip()
-
-        if choice == "1":
-            register_archive()
-
-        elif choice == "2":
-            show_archives()
-
-        elif choice == "3":
-            search_archives()
-
-        elif choice == "4":
-            archive_details()
-
-        elif choice == "5":
-            verify_archive()
-
-        elif choice == "6":
-            remove_archive_record()
-
-        elif choice == "7":
-            break
-
-        else:
-            print("Invalid option.")
-
-        input("\nPress Enter to continue...")
-
-
-# ============================================================
-# ABOUT H-VAULT
-# ============================================================
-
-def show_about():
-
-    device_count = fetch_one(
-        "SELECT COUNT(*) FROM devices"
-    )[0]
-
-    archive_count = fetch_one(
-        "SELECT COUNT(*) FROM archives"
-    )[0]
-
-    print("\n--- ABOUT H-VAULT ---")
-
-    print("Project:", PROJECT_NAME)
-    print("Version:", VERSION)
-
-    print("Purpose: HTC hardware and software preservation.")
-
-    print("Database: SQLite")
-    print("Device records:", device_count)
-    print("Registered archive records:", archive_count)
-
-    print("Database file:", DATABASE_PATH)
-    print("Archive folder:", ARCHIVES_DIRECTORY)
-
-
-# ============================================================
-# MAIN APPLICATION
-# ============================================================
-
-def show_header():
-
-    print("\n" + "=" * 58)
-    print("                       H-VAULT")
-    print("       HTC Hardware & Software Preservation Platform")
-    print("=" * 58)
-
-    print("Version:", VERSION)
-
-
-def main():
-
-    try:
-        initialize_database()
-
-    except (OSError, sqlite3.Error) as error:
-
-        print("H-VAULT could not initialize.")
-        print("Error:", error)
-        return
-
-    print("\nDatabase initialized successfully.")
-
-    while True:
-
-        show_header()
-
-        print("\n--- MAIN MENU ---")
-
-        print("1. View HTC device catalogue")
-        print("2. Search for an HTC device")
-        print("3. Add a new HTC device")
-        print("4. Edit an existing device")
-        print("5. Delete a device record")
-        print("6. Archive Manager")
-        print("7. About H-VAULT")
-        print("8. Exit")
-
-        choice = input(
-            "\nSelect an option (1-8): "
-        ).strip()
-
-        if choice == "1":
-            show_devices()
-
-        elif choice == "2":
-            search_devices()
-
-        elif choice == "3":
-            add_device()
-
-        elif choice == "4":
-            edit_device()
-
-        elif choice == "5":
-            delete_device()
-
-        elif choice == "6":
-            archive_manager()
-
-        elif choice == "7":
-            show_about()
-
-        elif choice == "8":
-
-            print("\nH-VAULT is closing.")
-            print("Your database records have been saved.")
-            print("HTC preservation continues!")
-
-            break
-
-        else:
-            print("\nInvalid option. Select 1 through 8.")
-
-        input("\nPress Enter to return to the main menu...")
-
-
-# ============================================================
-# PROGRAM ENTRY POINT
-# ============================================================
 
 if __name__ == "__main__":
-
     try:
-        main()
-
-    except KeyboardInterrupt:
-        print("\n\nH-VAULT stopped by keyboard interruption.")
-
-    except sqlite3.Error as error:
-        print("\nH-VAULT encountered a database error.")
-        print("Details:", error)
-        print("The application stopped to avoid continuing with unreliable database state.")
+        initialize_database()
+        HVault().mainloop()
+    except (OSError, sqlite3.Error) as error:
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showerror("H-VAULT", "H-VAULT hit a problem and stopped:\n{}".format(error))
