@@ -1,6 +1,6 @@
 <img width="1080" height="288" alt="Screenshot_20261209-170924_Chrome" src="https://github.com/user-attachments/assets/eddbf5f4-9d9a-4d1b-ad75-9f1131bf70d1" />
 
-**HTC Hardware & Software Preservation Platform**
+**The All-in-one HTC Hardware & Software tool for Windows and Linux**
 
 H-VAULT is a desktop app that helps the community keep track of, download, and verify HTC firmware, recoveries, kernel sources, SDKs and documentation, so they stay available after HTCdev shuts down on 31 December 2026.
 
